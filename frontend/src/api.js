@@ -1,5 +1,26 @@
 // One place for every call to the PharmaMesh+ backend.
-const BASE = (import.meta.env && import.meta.env.VITE_API_URL) || "http://127.0.0.1:8000";
+const ENV_URL = import.meta.env && import.meta.env.VITE_API_URL;
+const IS_TEST = import.meta.env && import.meta.env.MODE === "test";
+const BASE = ENV_URL || (IS_TEST ? "http://127.0.0.1:8000" : "/api");
+
+// In browser dev/prod, authentication uses HttpOnly SameSite cookies via the same-origin /api proxy
+// (zero tokens stored in localStorage/sessionStorage). In jsdom tests, an in-memory fallback is used.
+let inMemoryTestToken = "";
+let onUnauthorized = null;
+
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn;
+}
+
+export function getAuthToken() {
+  return IS_TEST ? inMemoryTestToken : "";
+}
+
+export function setAuthToken(token) {
+  if (IS_TEST) {
+    inMemoryTestToken = token || "";
+  }
+}
 
 export class ApiError extends Error {
   constructor(message, status, data) {
@@ -9,12 +30,21 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, { method = "GET", body } = {}) {
+async function request(path, { method = "GET", body, auth = true } = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "PharmaMesh",
+  };
+  if (IS_TEST && auth && inMemoryTestToken) {
+    headers.Authorization = `Bearer ${inMemoryTestToken}`;
+  }
+
   let res;
   try {
     res = await fetch(BASE + path, {
       method,
-      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      headers,
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
@@ -27,6 +57,10 @@ async function request(path, { method = "GET", body } = {}) {
     if (data && data.error) msg = data.error;
     else if (data && typeof data.detail === "string") msg = data.detail;
     else if (data && Array.isArray(data.detail) && data.detail[0]) msg = data.detail[0].msg;
+    if (res.status === 401 && auth && onUnauthorized) {
+      if (IS_TEST) inMemoryTestToken = "";
+      onUnauthorized(path);
+    }
     throw new ApiError(msg, res.status, data);
   }
   return data;
@@ -38,13 +72,50 @@ const qs = (params = {}) => {
 };
 
 export const api = {
-  health: () => request("/"),
+  health: () => request("/", { auth: false }),
+  authStores: () => request("/auth/stores", { auth: false }),
+  register: (body) => request("/auth/register", { method: "POST", body, auth: false }),
+  verifyRegistration: (body) => request("/auth/register/verify", { method: "POST", body, auth: false }),
+  resendRegistration: (body) => request("/auth/register/resend", { method: "POST", body, auth: false }),
+  requestClaim: (body) => request("/auth/claim/request", { method: "POST", body, auth: false }),
+  completeClaim: (body) => request("/auth/claim/complete", { method: "POST", body, auth: false }),
+  login: async (body) => {
+    const res = await request("/auth/login", { method: "POST", body, auth: false });
+    if (IS_TEST && res && (res.access_token || res.token)) {
+      inMemoryTestToken = res.access_token || res.token;
+    }
+    return res;
+  },
+  logout: async () => {
+    try {
+      return await request("/auth/logout", { method: "POST" });
+    } finally {
+      if (IS_TEST) inMemoryTestToken = "";
+    }
+  },
+  logoutAll: (body = { keep_current: true }) => request("/auth/logout-all", { method: "POST", body }),
+  me: () => request("/auth/me", { auth: false }),
+  changePassword: async (body) => {
+    const res = await request("/auth/change-password", { method: "POST", body });
+    if (IS_TEST && res && (res.access_token || res.token)) {
+      inMemoryTestToken = res.access_token || res.token;
+    }
+    return res;
+  },
+  forgotPassword: (body) => request("/auth/forgot-password", { method: "POST", body, auth: false }),
+  forgotUsername: (body) => request("/auth/forgot-username", { method: "POST", body, auth: false }),
+  verifyResetToken: (body) => request("/auth/verify-reset-token", { method: "POST", body, auth: false }),
+  resetPassword: (body) => request("/auth/reset-password", { method: "POST", body, auth: false }),
+  requestEmailChange: (body) => request("/auth/email/request-change", { method: "POST", body }),
+  verifyEmail: (body) => request("/auth/email/verify", { method: "POST", body }),
   stores: () => request("/stores"),
   medicines: () => request("/medicines"),
   summary: () => request("/dashboard/summary"),
   salesTrend: (days = 60) => request("/dashboard/sales-trend" + qs({ days })),
   inventory: (params) => request("/inventory" + qs(params)),
   receiveStock: (body) => request("/inventory/receive", { method: "POST", body }),
+  disposeStock: (body) => request("/inventory/dispose", { method: "POST", body }),
+  disposals: (params) => request("/inventory/disposals" + qs(params)),
   sell: (body) => request("/billing/sale", { method: "POST", body }),
   recentSales: (params) => request("/billing/recent" + qs(params)),
   alerts: (params) => request("/alerts" + qs(params)),

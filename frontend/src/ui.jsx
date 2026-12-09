@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 // ---------- data loading hook
 export function useApi(fn, deps = []) {
@@ -22,9 +22,21 @@ export function useApi(fn, deps = []) {
 // ---------- formatting
 export const money = (v) => (v == null ? "-" : "\u20B9" + Number(v).toLocaleString("en-IN", { maximumFractionDigits: 0 }));
 export const num = (v) => (v == null ? "-" : Number(v).toLocaleString("en-IN"));
+export const shortStore = (name) => (name ? name.replace("PharmaMesh ", "") : "");
 
-// ---------- shared app data (stores + medicines) and toasts
-const AppCtx = createContext({ stores: [], medicines: [], toast: () => {} });
+// ---------- shared app data (current store, stores, medicines, alerts, toasts)
+const AppCtx = createContext({
+  currentStore: null,
+  username: "",
+  stores: [],
+  medicines: [],
+  alertsData: null,
+  version: 0,
+  toast: () => {},
+  refresh: () => {},
+  navigate: () => {},
+  logout: () => {},
+});
 export const useApp = () => useContext(AppCtx);
 export { AppCtx };
 
@@ -74,7 +86,7 @@ export function ErrorBox({ error, onRetry }) {
   return (
     <div className="state error" role="alert">
       <strong>Something went wrong.</strong> {error?.message || String(error)}
-      {onRetry && <button className="btn small" onClick={onRetry}>Try again</button>}
+      {onRetry && <button type="button" className="btn small" onClick={onRetry}>Try again</button>}
     </div>
   );
 }
@@ -98,14 +110,20 @@ export function Select({ label, value, onChange, children, ...rest }) {
   );
 }
 
-export function Field({ label, children }) {
-  return <label className="field">{label && <span>{label}</span>}{children}</label>;
+export function Field({ label, error, children }) {
+  return (
+    <label className="field">
+      {label && <span>{label}</span>}
+      {children}
+      {error && <small className="field-err">{error}</small>}
+    </label>
+  );
 }
 
-export function StoreSelect({ value, onChange, all = true, label = "Store" }) {
+export function StoreSelect({ value, onChange, all = true, label = "Store", disabled = false }) {
   const { stores } = useApp();
   return (
-    <Select label={label} value={value} onChange={onChange} aria-label={label}>
+    <Select label={label} value={value} onChange={onChange} aria-label={label} disabled={disabled}>
       {all && <option value="">All stores</option>}
       {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
     </Select>
@@ -118,7 +136,11 @@ export function MedicineSelect({ value, onChange, label = "Medicine", options })
   return (
     <Select label={label} value={value} onChange={onChange} aria-label={label}>
       <option value="">Select medicine</option>
-      {list.map((m) => <option key={m.id} value={m.id}>{m.name}{m.extra ? ` (${m.extra})` : ""}</option>)}
+      {list.map((m) => (
+        <option key={m.id} value={m.id}>
+          {m.name}{m.prescription_only ? " [Rx]" : ""}{m.extra ? ` (${m.extra})` : ""}
+        </option>
+      ))}
     </Select>
   );
 }
@@ -137,6 +159,77 @@ export function Table({ columns, rows, empty = "Nothing to show.", rowKey }) {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+export function usePagination(rows, pageSize = 15) {
+  const [page, setPage] = useState(1);
+  const total = rows ? rows.length : 0;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const currentPage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    setPage(1);
+  }, [total]);
+
+  const paged = useMemo(() => {
+    if (!rows || !rows.length) return [];
+    const start = (currentPage - 1) * pageSize;
+    return rows.slice(start, start + pageSize);
+  }, [rows, currentPage, pageSize]);
+
+  return { page: currentPage, totalPages, total, pageSize, setPage, paged };
+}
+
+export function Pagination({ page, totalPages, total, onPageChange }) {
+  if (totalPages <= 1) return null;
+  return (
+    <div className="pagination" role="navigation" aria-label="Pagination">
+      <span className="muted">Page {page} of {totalPages} ({num(total)} rows)</span>
+      <div className="pagination-btns">
+        <button type="button" className="btn secondary small" disabled={page <= 1} onClick={() => onPageChange(page - 1)}>Previous</button>
+        <button type="button" className="btn secondary small" disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>Next</button>
+      </div>
+    </div>
+  );
+}
+
+export function ConfirmModal({
+  open,
+  title,
+  message,
+  confirmLabel = "Confirm",
+  confirmTone = "primary",
+  busy = false,
+  onConfirm,
+  onCancel,
+  children,
+}) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape" && !busy) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, busy, onCancel]);
+
+  if (!open) return null;
+  const toneClass = confirmTone === "danger" ? "danger" : confirmTone === "success" ? "success" : "";
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={() => !busy && onCancel()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" onClick={(e) => e.stopPropagation()}>
+        <h3 id="modal-title">{title}</h3>
+        {message && <p className="modal-msg">{message}</p>}
+        {children}
+        <div className="modal-actions">
+          <button type="button" className="btn secondary" disabled={busy} onClick={onCancel}>Cancel</button>
+          <button type="button" className={`btn ${toneClass}`} disabled={busy} onClick={onConfirm}>
+            {busy ? "Processing..." : confirmLabel}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

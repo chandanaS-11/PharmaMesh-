@@ -3,15 +3,26 @@ from collections import defaultdict
 from datetime import date
 from math import asin, cos, radians, sin, sqrt
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..models import Batch, Medicine, Stock, Store
+from ..models import Batch, Medicine, Stock, Store, Transfer
+
+
+def pending_reserved_map(db: Session, store_id: int | None = None) -> dict[tuple[int, int], int]:
+    """Units currently reserved by pending outgoing transfers, keyed by (from_store_id, batch_id)."""
+    q = (select(Transfer.from_store_id, Transfer.batch_id, func.coalesce(func.sum(Transfer.quantity), 0))
+         .where(Transfer.status == "pending")
+         .group_by(Transfer.from_store_id, Transfer.batch_id))
+    if store_id is not None:
+        q = q.where(Transfer.from_store_id == store_id)
+    return {(int(s_id), int(b_id)): int(qty) for s_id, b_id, qty in db.execute(q).all()}
 
 
 def stock_rows(db: Session, today: date, store_id: int | None = None, medicine_id: int | None = None,
                include_zero: bool = False) -> list[dict]:
     """Every stock line joined with its batch, medicine and store, plus days to expiry."""
+    reserved_map = pending_reserved_map(db, store_id=store_id)
     q = (select(Stock, Batch, Medicine, Store)
          .join(Batch, Stock.batch_id == Batch.id)
          .join(Medicine, Batch.medicine_id == Medicine.id)
@@ -26,12 +37,16 @@ def stock_rows(db: Session, today: date, store_id: int | None = None, medicine_i
     out = []
     for s, b, m, st in db.execute(q).all():
         days = (b.expiry_date - today).days
+        reserved = reserved_map.get((st.id, b.id), 0)
+        available = max(0, s.quantity - reserved)
         out.append({
             "store_id": st.id, "store_name": st.name,
             "medicine_id": m.id, "medicine_name": m.name, "category": m.category,
+            "prescription_only": m.prescription_only,
             "batch_id": b.id, "batch_no": b.batch_no, "expiry_date": b.expiry_date.isoformat(),
             "days_to_expiry": days, "expired": days < 0,
-            "quantity": s.quantity, "cost_price": b.cost_price, "mrp": b.mrp,
+            "quantity": s.quantity, "reserved_quantity": reserved, "available_quantity": available,
+            "cost_price": b.cost_price, "mrp": b.mrp,
             "value_at_cost": round(s.quantity * b.cost_price, 2),
             "_expiry": b.expiry_date,
         })

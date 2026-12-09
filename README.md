@@ -1,86 +1,117 @@
 # PharmaMesh+ - Smart Inventory and Pharmacy Intelligence
 
-Backend (Phase 1) of the Review project. React dashboard comes in Phase 2.
+Multi-store pharmacy inventory, FEFO billing, demand forecasting, anomaly detection, and inter-store stock transfers with per-store authentication, password recovery, and isolation.
 
-## What works now
+## Features
 
-| Feature | Where | How it works |
+| Feature | Backend | Frontend |
 |---|---|---|
-| Batch + expiry inventory | `services/inventory.py`, `GET /inventory`, `POST /inventory/receive` | Every medicine has batches; every batch has an expiry date and a quantity per store |
-| FEFO billing | `POST /billing/sale` | Sells from the earliest-expiry batch first, never sells expired stock, all-or-nothing per bill |
-| Alerts | `GET /alerts` | Rules: expired, near-expiry (60 days), low stock, stock-out, expected-to-expire-unsold |
-| Demand forecasting | `GET /forecast/{store}/{medicine}`, `GET /forecast/evaluation` | One global XGBoost model vs two baselines, rolling-origin evaluation |
-| Reorder suggestions | `GET /reorder` | Forecast over lead time + cover days + safety stock - stock on hand |
-| Mesh transfers | `GET /mesh/recommendations`, `POST /mesh/transfers`, `/approve`, `/reject` | Moves stock that would expire unsold to stores that will run short |
-| Anomaly detection | `GET /anomalies` | Isolation Forest + rule gate; plus zero-sales streak rule |
-| Dashboard numbers | `GET /dashboard/summary` | Stock value, near-expiry value, alert counts, sales, per-store totals |
+| Store authentication, registration & recovery | `routers/auth.py`, `services/auth.py`, `services/mailer.py` | `pages/Login.jsx`, `pages/Register.jsx`, `pages/Settings.jsx`, first-login password gate |
+| Batch + expiry inventory & disposal | `services/inventory.py`, `GET /inventory`, `POST /inventory/receive`, `POST /inventory/dispose`, `GET /inventory/disposals` | `pages/Inventory.jsx` (filters, CSV export, disposal audit log) |
+| FEFO billing + Rx verification | `POST /billing/sale`, `GET /billing/recent` | `pages/Billing.jsx` (FEFO deduction, `[Rx]` verification reference) |
+| Alerts | `services/alerts.py`, `GET /alerts` | `pages/Alerts.jsx` (severity/type filters, drill-down links) |
+| Demand forecasting (cached) | `services/forecasting.py`, `GET /forecast/{store}/{medicine}`, `GET /forecast/evaluation` | `pages/Forecast.jsx` (XGBoost vs baselines + joblib disk cache) |
+| Reorder suggestions | `services/reorder.py`, `GET /reorder` | `pages/Reorder.jsx` (urgency filters, CSV export) |
+| Mesh transfers | `services/mesh.py`, `GET /mesh/recommendations`, `POST /mesh/transfers`, `/approve`, `/reject` | `pages/Mesh.jsx` (Overview, Recommendations, Pending, History, confirmations) |
+| Anomaly detection | `services/anomaly.py`, `GET /anomalies` | `pages/Anomalies.jsx` (Isolation Forest spikes/drops + zero-sales streaks) |
+| Dashboard | `services/dashboard.py`, `GET /dashboard/summary`, `/dashboard/sales-trend` | `pages/Dashboard.jsx` (store KPIs, sales trend, category stock chart) |
 
-Not built yet (planned): login/roles (JWT), React dashboard, Docker. Held for Review 3 as agreed: drug chatbot, LSTM.
+## Automatic Store Initialization & Security Setup
 
-## Run it on Windows (PowerShell)
+No manual CLI command or hardcoded frontend password is required to start using PharmaMesh+:
 
+1. **First-time startup**: On backend startup, `init_store_accounts()` automatically creates accounts for all 4 pharmacy stores (`store1`..`store4`) if they do not exist yet, without overwriting existing accounts.
+2. **Temporary credentials**: If no password is configured in `backend/.env` for a store, a cryptographically random temporary password is generated, stored only as a salted `scrypt` hash in SQLite, and written once (in development mode) to `backend/data/first_login_credentials.txt` (gitignored).
+3. **Forced password change on first login**: Logging in with a temporary password requires setting a strong personal password (min 8 chars with uppercase, lowercase, number, and symbol) before accessing any store pages or API endpoints. Once all stores have changed their temporary passwords, `first_login_credentials.txt` is automatically deleted.
+4. **Onboarding / Claiming preinitialized stores**: A store owner whose preinitialized account is not yet verified (`email_verified = False` or `must_change_password = True`) can also claim it from **Register Store → Claim preinitialized store** by verifying ownership of the store's registered email (`POST /auth/claim/request` → `POST /auth/claim/complete`), setting their own username and password. Once claimed and verified, duplicate registrations and further claims are blocked.
+5. **Unique verified email per store for password recovery**: Each of the four stores maintains its own unique registered email address (`PHARMAMESH_STORE_1_EMAIL`..`PHARMAMESH_STORE_4_EMAIL`, or updated and verified individually in **Settings**). Only stores with a verified email can receive self-service password reset verification tokens.
+
+### Optional Environment Configuration (`backend/.env`)
+
+Copy `backend/.env.example` to `backend/.env` to customize environment behavior or configure SMTP for email delivery:
+
+```env
+PHARMAMESH_ENV=development
+PHARMAMESH_FRONTEND_URL=http://localhost:5173
+PHARMAMESH_SESSION_TTL_HOURS=24
+PHARMAMESH_RESET_TOKEN_TTL_MINUTES=30
+PHARMAMESH_EMAIL_VERIFY_TOKEN_TTL_MINUTES=30
+
+# Optional SMTP settings (required in production for Forgot Password & Email Verification)
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USER=your-smtp-user
+SMTP_PASSWORD=your-smtp-password
+SMTP_FROM=noreply@pharmamesh.local
+SMTP_USE_TLS=true
 ```
-cd pharmamesh\backend
-python -m venv venv
-venv\Scripts\activate
+
+> **Development email fallback**: When `PHARMAMESH_ENV=development` and `SMTP_HOST` is blank, password reset and email verification messages are written locally to `backend/data/dev_outbox.json` (disabled in `PHARMAMESH_ENV=production`). Reset tokens are always stored hashed (SHA-256) and are never returned publicly in API responses.
+
+### Developer / Administrator Account Recovery & Local Onboarding CLI
+
+For local development when SMTP/Gmail is unavailable, you can provision a store's owner email and generate a single-use expiring claim token directly in your terminal (strictly disabled when `PHARMAMESH_ENV=production`):
+
+```powershell
+cd c:\pharmaMesh\backend
+.\venv\Scripts\activate
+python -m scripts.manage_accounts list
+python -m scripts.manage_accounts onboard --store-id 1 --email owner1@example.com
+python -m scripts.manage_accounts reset-temp --store-id 1
+python -m scripts.manage_accounts set --store-id 1 --username store1 --email store1@example.com
+```
+
+### Frontend (`frontend/.env`)
+
+By default, the Vite frontend proxies `/api/*` requests to `http://127.0.0.1:8000` so store sign-in uses same-origin `HttpOnly`, `SameSite=Lax` session cookies without storing tokens in `localStorage` or `sessionStorage` (`X-Requested-With: PharmaMesh` is sent on all requests for CSRF protection). Copy `frontend/.env.example` to `frontend/.env` only if you want to override `VITE_API_URL` directly (for example `http://127.0.0.1:8000`).
+
+> **Swagger UI (`http://127.0.0.1:8000/docs`)**: Swagger remains available for developer API testing via its `Authorize` button (`StoreOAuth2` or `BearerAuth`), while pharmacy users log in through the web application (`http://localhost:5173`).
+
+## Run Locally (Windows PowerShell)
+
+### 1. Backend
+
+```powershell
+cd c:\pharmaMesh\backend
+.\venv\Scripts\activate
 pip install -r requirements.txt
-python -m scripts.generate_data
 uvicorn app.main:app --reload
 ```
 
-Open http://127.0.0.1:8000/docs - an interactive page where you can try every endpoint.
-Run the tests with `pytest`. To reset the demo data run `python -m scripts.generate_data` again.
+API docs: http://127.0.0.1:8000/docs
 
-## Folder map
+### 2. Frontend
 
-```
-backend/
-  app/
-    config.py          business-rule numbers (lead time, safety stock, near-expiry days ...)
-    models.py          database tables
-    main.py            FastAPI app
-    seed.py            synthetic data generator
-    routers/           the API endpoints (inventory, intelligence, mesh)
-    services/          the logic: inventory, risk, forecasting, alerts, reorder, mesh, anomaly, dashboard
-  scripts/generate_data.py
-  tests/               23 automated tests
+```powershell
+cd c:\pharmaMesh\frontend
+npm install
+npm run dev
 ```
 
-## Key ideas to be able to explain
+Dashboard: http://localhost:5173
 
-**FEFO** (first-expiry-first-out): billing always takes stock from the batch that expires soonest.
+## Running Tests
 
-**Expiry risk** (`services/risk.py`): simulate selling at the forecast daily demand, earliest expiry first; whatever is
-left of a batch on its expiry day is "expected unsold". Example: 100 units, expiry in 10 days, demand 2/day -> 11 days
-x 2 = 22 sold, 78 expected to expire.
+### Backend (`pytest`)
 
-**Mesh recommendation** (`services/mesh.py`): (1) find batches with expected-unsold units and at least 21 days of life
-left; (2) find stores with fewer than 14 days of cover; (3) match biggest value at risk first, neediest then nearest
-store first; (4) never send more than the receiver can sell before expiry. Every recommendation carries a plain-English
-reason, and a manager must approve it.
+```powershell
+cd c:\pharmaMesh\backend
+.\venv\Scripts\python.exe -m pytest -v
+```
 
-**Forecasting** (`services/forecasting.py`): features are yesterday, same day last week, two weeks ago, 7- and 28-day
-averages, weekday, month, season, store and medicine. Multi-day forecasts feed each predicted day back in.
-Evaluation trains only on data before the test window (no leakage) and forecasts 7 days ahead from four origins.
+### Frontend (`vitest` & production build)
 
-**Reorder point**: forecast demand over lead time + safety stock (1.65 x demand variability x sqrt(lead time)).
+```powershell
+cd c:\pharmaMesh\frontend
+npm test
+npm run build
+```
 
-## Results measured on the synthetic data (seed 42)
+For end-to-end live tests against a running backend:
 
-- Forecast error (WAPE, last 28 days, 96 store-medicine series): XGBoost 24.5%, moving average 25.6%,
-  seasonal naive 33.1%. XGBoost beats the best baseline only modestly. Reason: daily sales in the generated
-  data are Poisson-random, and even a model that knew the true average demand would score roughly 23% on this data.
-  So the model is close to the best possible here. On real pharmacy data the gap may be larger or smaller.
-- Anomaly detection found 12 of 13 injected problems (10 spikes, 3 zero-sales streaks) with 2 extra flags. The one
-  missed was on a slow-selling medicine (under 4 units/day), which the zero-streak rule deliberately ignores.
-- Mesh: 11 transfers recommended on the demo data, about 17,000 in stock value that would otherwise have expired.
-  This is a simulation result on generated data, not a real-world saving.
-
-Your numbers will be similar but not identical, because the generator is anchored to today's date.
-
-## Honest limitations (say these in the review)
-
-- All data is synthetic. No real pharmacy data was used.
-- Transfer rules differ by state and licence; the system only recommends and a human approves.
-- Demand is forecast per store and medicine from sales history only (no promotions, prices or outbreaks).
-- No authentication yet. Transport cost and logistics are out of scope.
+```powershell
+cd c:\pharmaMesh\frontend
+$env:LIVE_USERNAME="store1"
+$env:LIVE_PASSWORD="<your-store1-password>"
+npm run test:live
+```

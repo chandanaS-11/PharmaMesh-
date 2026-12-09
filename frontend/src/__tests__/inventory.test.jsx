@@ -75,11 +75,13 @@ describe("inventory receiving form", () => {
     Object.entries(validValues).forEach(([field, value]) => change(field, value));
     expect(receiveButton).toBeEnabled();
 
+    const now = new Date();
+    const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     const invalidValues = [
       ["store", ""],
       ["medicine", ""],
       ["batch", "  "],
-      ["expiry", new Date().toISOString().slice(0, 10)],
+      ["expiry", localToday],
       ["cost", "0"],
       ["mrp", "44"],
       ["quantity", "1.5"],

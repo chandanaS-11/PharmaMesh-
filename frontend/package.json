@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:live": "node -e \"import('node:child_process').then(({execSync})=>execSync('npx vitest run',{stdio:'inherit',env:{...process.env,LIVE:'1'}}))\""
   },
   "dependencies": {
     "react": "^18.3.1",

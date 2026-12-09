@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError } from "../api.js";
+import { api, ApiError, getAuthToken, setAuthToken, setUnauthorizedHandler } from "../api.js";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  setUnauthorizedHandler(null);
+  setAuthToken("");
+  window.localStorage.clear();
+  vi.restoreAllMocks();
+});
 const reply = (status, body) => vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: status < 400, status, json: async () => body });
 
 describe("api client", () => {
@@ -26,5 +31,30 @@ describe("api client", () => {
     const spy = reply(200, []);
     await api.inventory({ store_id: "", medicine_id: 3 });
     expect(spy.mock.calls[0][0]).toMatch(/\/inventory\?medicine_id=3$/);
+  });
+  it("sends cookies and CSRF header without persisting tokens in localStorage", async () => {
+    const spy = reply(200, {
+      token: "session-secret",
+      username: "store1",
+      store: { id: 1, name: "PharmaMesh Store 1 - Central" },
+    });
+    await api.login({ store_id: 1, username: "store1", password: "ValidPassword#1" });
+    const fetchOpts = spy.mock.calls[0][1];
+    expect(fetchOpts.credentials).toBe("include");
+    expect(fetchOpts.headers["X-Requested-With"]).toBe("PharmaMesh");
+    expect(window.localStorage.getItem("pharmamesh_auth_token")).toBeNull();
+    expect(getAuthToken()).toBe("session-secret");
+  });
+  it("triggers unauthorized handler on 401 for authenticated endpoints only", async () => {
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+    reply(401, { detail: "Session expired" });
+    await expect(api.inventory()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+
+    onUnauthorized.mockClear();
+    reply(401, { detail: "Not signed in" });
+    await expect(api.me()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).not.toHaveBeenCalled();
   });
 });

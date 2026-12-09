@@ -52,6 +52,7 @@ class Sale(Base):
     quantity: Mapped[int] = mapped_column(Integer)
     unit_price: Mapped[float] = mapped_column(Float)
     sold_at: Mapped[datetime] = mapped_column(DateTime)
+    rx_reference: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 
 class DailySales(Base):
@@ -77,3 +78,67 @@ class Transfer(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class Disposal(Base):
+    """Audit record for expired stock written off and removed from a store's shelves."""
+    __tablename__ = "disposals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    medicine_id: Mapped[int] = mapped_column(ForeignKey("medicines.id"), index=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), index=True)
+    quantity: Mapped[int] = mapped_column(Integer)
+    cost_value: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(String(200))
+    disposed_by: Mapped[str] = mapped_column(String(80))
+    disposed_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class StoreAccount(Base):
+    """Store login account (one store-level account per pharmacy store)."""
+    __tablename__ = "store_accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), unique=True, index=True)
+    username: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    pending_email: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
+    password_hash: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class AuthSession(Base):
+    """Opaque bearer session token stored as SHA-256 hash."""
+    __tablename__ = "auth_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    username: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class PasswordResetToken(Base):
+    """Single-use expiring password reset token (stored hashed)."""
+    __tablename__ = "password_reset_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_account_id: Mapped[int] = mapped_column(ForeignKey("store_accounts.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class EmailVerificationToken(Base):
+    """Single-use expiring email verification token (stored hashed)."""
+    __tablename__ = "email_verification_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_account_id: Mapped[int] = mapped_column(ForeignKey("store_accounts.id"), index=True)
+    new_email: Mapped[str] = mapped_column(String(160))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)

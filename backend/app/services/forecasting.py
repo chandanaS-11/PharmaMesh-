@@ -11,24 +11,40 @@ each predicted day becomes input for the next.
 """
 from datetime import date, timedelta
 
+import joblib
 import numpy as np
 import pandas as pd
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from xgboost import XGBRegressor
 
-from ..config import FORECAST_HORIZON
+from ..config import FORECAST_HORIZON, model_cache_dir
+from ..models import DailySales
 from .history import load_history, to_matrix
 
 FEATURES = ["lag1", "lag7", "lag14", "roll7", "roll28", "dow", "month", "doy_sin", "doy_cos", "medicine_id", "store_id"]
 MIN_HISTORY_DAYS = 60
 
-_MODEL: dict = {}      # {"model":..., "trained_until": date}
-_FC_CACHE: dict = {}   # forecast cache, valid for one as_of date + model
+_MODEL: dict = {}      # {"model":..., "trained_until": date, "row_count": int}
+_FC_CACHE: dict = {}   # forecast cache, valid for one (as_of, horizon, row_count)
 
 
-def reset_cache():
+def reset_cache(clear_disk: bool = False):
     _MODEL.clear()
     _FC_CACHE.clear()
+    if clear_disk:
+        path = model_cache_dir() / "xgb_demand.joblib"
+        if path.exists():
+            path.unlink()
+
+
+def _history_signature(db: Session, as_of: date) -> int:
+    """Count DailySales rows up to as_of (and sum of quantities) to detect data updates."""
+    count, total_qty = db.execute(
+        select(func.count(DailySales.id), func.coalesce(func.sum(DailySales.quantity), 0))
+        .where(DailySales.date <= as_of)
+    ).one()
+    return int(count or 0) * 1_000_000_007 + int(total_qty or 0)
 
 
 # ------------------------------------------------------------------ features
@@ -92,16 +108,59 @@ def seasonal_naive_forecast(Y: np.ndarray, horizon: int) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ production model + cached forecasts
+def _cache_file():
+    return model_cache_dir() / "xgb_demand.joblib"
+
+
+def _db_key(db: Session) -> str:
+    bind = db.get_bind()
+    return str(bind.url) if bind is not None else ""
+
+
 def get_model(db: Session, as_of: date, force: bool = False) -> XGBRegressor | None:
-    if _MODEL and not force:
+    sig = _history_signature(db, as_of)
+    db_key = _db_key(db)
+    if (
+        _MODEL
+        and not force
+        and _MODEL.get("trained_until") == as_of
+        and _MODEL.get("data_sig") == sig
+        and _MODEL.get("db_key") == db_key
+    ):
         return _MODEL["model"]
+
+    cache_path = _cache_file()
+    if not force and cache_path.exists():
+        try:
+            saved = joblib.load(cache_path)
+            if (
+                isinstance(saved, dict)
+                and saved.get("trained_until") == as_of
+                and saved.get("data_sig") == sig
+                and saved.get("db_key") == db_key
+                and saved.get("model") is not None
+            ):
+                _MODEL.clear()
+                _MODEL.update(saved)
+                _FC_CACHE.clear()
+                return _MODEL["model"]
+        except Exception:
+            pass
+
     df = load_history(db, as_of)
     if df.empty or df["date"].nunique() < MIN_HISTORY_DAYS:
         return None
-    _MODEL["model"] = train_model(df)
-    _MODEL["trained_until"] = as_of
+    model = train_model(df)
+    payload = {"model": model, "trained_until": as_of, "data_sig": sig, "db_key": db_key}
+    _MODEL.clear()
+    _MODEL.update(payload)
     _FC_CACHE.clear()
-    return _MODEL["model"]
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(payload, cache_path)
+    except Exception:
+        pass
+    return model
 
 
 def forecast_all(db: Session, today: date, horizon: int = FORECAST_HORIZON) -> dict | None:
@@ -110,7 +169,9 @@ def forecast_all(db: Session, today: date, horizon: int = FORECAST_HORIZON) -> d
     Uses history up to yesterday. Returns {"index": {(store, med): row}, "dates": [...], "yhat": array, "pairs": array}.
     """
     as_of = today - timedelta(days=1)
-    key = (as_of, horizon)
+    sig = _history_signature(db, as_of)
+    db_key = _db_key(db)
+    key = (as_of, horizon, sig, db_key)
     if key in _FC_CACHE:
         return _FC_CACHE[key]
     model = get_model(db, as_of)
@@ -151,7 +212,9 @@ def evaluate(db: Session, today: date, test_days: int = 28, step: int = 7) -> di
     """Rolling-origin evaluation on the last `test_days` days. No data leakage: the model is trained only on
     data before the first test origin, then asked to forecast `step` days ahead from each origin."""
     as_of = today - timedelta(days=1)
-    key = ("eval", as_of, test_days, step)
+    sig = _history_signature(db, as_of)
+    db_key = _db_key(db)
+    key = ("eval", as_of, test_days, step, sig, db_key)
     if key in _FC_CACHE:
         return _FC_CACHE[key]
     df = load_history(db, as_of)
@@ -171,16 +234,18 @@ def evaluate(db: Session, today: date, test_days: int = 28, step: int = 7) -> di
         actual.append(Y[:, o:o + step])
     A = np.hstack(actual)
     P = {k: np.hstack(v) for k, v in preds.items()}
+    total_actual = float(A.sum())
 
     def metrics(p):
         err = p - A
-        return {"wape": round(float(np.abs(err).sum() / A.sum() * 100), 2),
+        wape = round(float(np.abs(err).sum() / total_actual * 100), 2) if total_actual > 0 else 0.0
+        return {"wape": wape,
                 "mae": round(float(np.abs(err).mean()), 3), "rmse": round(float(np.sqrt((err ** 2).mean())), 3)}
 
     table = [{"model": k, **metrics(v)} for k, v in P.items()]
     base = next(r for r in table if r["model"] == "moving_average_14")["wape"]
     for r in table:
-        r["improvement_vs_moving_average_pct"] = round((base - r["wape"]) / base * 100, 1)
+        r["improvement_vs_moving_average_pct"] = round((base - r["wape"]) / base * 100, 1) if base > 0 else 0.0
     result = {"test_period": [dates[first].date().isoformat(), dates[-1].date().isoformat()],
               "forecast_horizon_days": step, "series_evaluated": int(len(pairs)),
               "metrics": sorted(table, key=lambda r: r["wape"]),

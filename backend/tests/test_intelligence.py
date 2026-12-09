@@ -5,6 +5,7 @@ import numpy as np
 
 from app.models import Batch, DailySales, Medicine, Stock, Store
 from app.seed import generate
+from tests.conftest import login_client
 
 TODAY = date(2026, 11, 17)
 
@@ -15,6 +16,7 @@ def seeded(db, days=200):
 
 def test_forecast_shape_and_non_negative(client, db):
     seeded(db)
+    login_client(client, db, 1)
     r = client.get("/forecast/1/1")
     assert r.status_code == 200
     f = r.json()["forecast"]
@@ -24,18 +26,23 @@ def test_forecast_shape_and_non_negative(client, db):
 
 def test_forecast_unknown_series_404(client, db):
     seeded(db)
-    assert client.get("/forecast/999/1").status_code == 404
+    login_client(client, db, 1)
+    assert client.get("/forecast/1/999").status_code == 404
 
 
 def test_forecast_needs_history(client, db):
-    db.add_all([Store(name="S", latitude=0, longitude=0), Medicine(name="M", category="x")])
+    s = Store(name="S", latitude=0, longitude=0)
+    m = Medicine(name="M", category="x")
+    db.add_all([s, m])
     db.commit()
+    login_client(client, db, s.id)
     assert client.get("/forecast/1/1").status_code == 404
     assert client.get("/forecast/evaluation").status_code == 422
 
 
 def test_xgboost_beats_naive_seasonal_baseline(client, db):
     seeded(db, days=365)
+    login_client(client, db, 1)
     m = {r["model"]: r for r in client.get("/forecast/evaluation").json()["metrics"]}
     assert m["xgboost"]["wape"] < m["seasonal_naive_7"]["wape"]
     assert m["xgboost"]["wape"] <= m["moving_average_14"]["wape"] * 1.05    # at least on par with the best simple baseline
@@ -43,6 +50,7 @@ def test_xgboost_beats_naive_seasonal_baseline(client, db):
 
 def test_alerts_cover_expired_and_near_expiry(client, db):
     seeded(db)
+    login_client(client, db, 1)
     a = client.get("/alerts").json()
     types = {x["type"] for x in a["alerts"]}
     assert {"expired", "near_expiry"} <= types
@@ -53,8 +61,9 @@ def test_alerts_cover_expired_and_near_expiry(client, db):
 
 def test_dashboard_summary(client, db):
     seeded(db)
+    login_client(client, db, 1)
     d = client.get("/dashboard/summary").json()
-    assert d["stores"] == 4 and d["medicines"] == 24 and d["total_units"] > 0
+    assert d["stores"] == 1 and d["medicines"] == 24 and d["total_units"] > 0
     assert d["alerts_total"] == sum(d["alerts_by_type"].values())
 
 
@@ -71,12 +80,13 @@ def test_dashboard_sales_trend_aggregates_and_zero_fills_days(client, db):
         DailySales(store_id=stores[0].id, medicine_id=med.id, date=TODAY, quantity=2),
     ])
     db.commit()
+    login_client(client, db, stores[0].id)
 
     response = client.get("/dashboard/sales-trend", params={"days": 3})
 
     assert response.status_code == 200
     assert response.json() == [
-        {"date": (TODAY - timedelta(days=2)).isoformat(), "units": 7},
+        {"date": (TODAY - timedelta(days=2)).isoformat(), "units": 3},
         {"date": (TODAY - timedelta(days=1)).isoformat(), "units": 0},
         {"date": TODAY.isoformat(), "units": 2},
     ]
@@ -84,6 +94,7 @@ def test_dashboard_sales_trend_aggregates_and_zero_fills_days(client, db):
 
 def test_reorder_suggestions_are_sensible(client, db):
     seeded(db)
+    login_client(client, db, 1)
     r = client.get("/reorder").json()["suggestions"]
     assert r and all(x["suggested_order_qty"] >= 1 and x["usable_stock"] <= x["reorder_point"] for x in r)
 
@@ -108,6 +119,7 @@ def build_mesh_scenario(db):
 
 def test_mesh_recommends_surplus_to_short_store(client, db):
     s1, s2, b = build_mesh_scenario(db)
+    login_client(client, db, s1.id)
     r = client.get("/mesh/recommendations").json()["recommendations"]
     assert len(r) == 1
     rec = r[0]
@@ -118,6 +130,7 @@ def test_mesh_recommends_surplus_to_short_store(client, db):
 
 def test_mesh_recommendation_can_be_executed(client, db):
     s1, s2, b = build_mesh_scenario(db)
+    login_client(client, db, s1.id)
     rec = client.get("/mesh/recommendations").json()["recommendations"][0]
     t = client.post("/mesh/transfers", json={"from_store_id": rec["from_store_id"], "to_store_id": rec["to_store_id"],
                                               "batch_id": rec["batch_id"], "quantity": rec["quantity"]}).json()
@@ -138,6 +151,7 @@ def test_anomaly_detection_finds_injected_spike(client, db):
             q = 80
         db.add(DailySales(store_id=s.id, medicine_id=med.id, date=TODAY - timedelta(days=i), quantity=q))
     db.commit()
+    login_client(client, db, s.id)
     found = client.get("/anomalies").json()["anomalies"]
     assert any(a["date"] == (TODAY - timedelta(days=20)).isoformat() and a["kind"] == "spike" for a in found)
 
@@ -152,5 +166,6 @@ def test_anomaly_detection_finds_zero_streak(client, db):
         if q:
             db.add(DailySales(store_id=s.id, medicine_id=med.id, date=TODAY - timedelta(days=i), quantity=q))
     db.commit()
+    login_client(client, db, s.id)
     found = client.get("/anomalies").json()["anomalies"]
     assert any(a["kind"] == "zero_streak" and a["days"] == 3 for a in found)

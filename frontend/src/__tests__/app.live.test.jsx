@@ -1,21 +1,38 @@
 /**
  * End-to-end test: renders the real React app and talks to the REAL running backend.
- * Run with:  LIVE=1 npm test      (start the backend first and generate demo data)
+ * Run with:  npm run test:live   (after starting backend and setting LIVE_USERNAME / LIVE_PASSWORD)
  * Skipped automatically when LIVE is not set, so plain `npm test` needs no backend.
  */
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../App.jsx";
+import { setAuthToken } from "../api.js";
 
 const live = process.env.LIVE ? describe : describe.skip;
 const T = { timeout: 60000 };
-afterEach(() => { cleanup(); window.location.hash = ""; });
+afterEach(() => { cleanup(); window.location.hash = ""; setAuthToken(""); });
 const nav = (label) => fireEvent.click(within(document.querySelector(".nav")).getByText(label, { exact: false }));
 
+async function signInIfNeeded() {
+  if (!screen.queryByLabelText("Username")) return;
+  const username = process.env.LIVE_USERNAME || "store1";
+  const password = process.env.LIVE_PASSWORD || "";
+  if (!password) {
+    throw new Error("Set LIVE_PASSWORD (and optionally LIVE_USERNAME) to run live E2E tests.");
+  }
+  fireEvent.change(screen.getByLabelText("Username"), { target: { value: username } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: password } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in to store" }));
+}
+
 live("PharmaMesh+ app against the live backend", () => {
+  beforeEach(() => { setAuthToken(""); });
+
   it("shows the dashboard with real numbers", async () => {
     render(<App />);
+    await screen.findByLabelText("Username", {}, T);
+    await signInIfNeeded();
     expect(await screen.findByText("Stock value (at cost)", {}, T)).toBeInTheDocument();
     expect(await screen.findByText("API connected", {}, T)).toBeInTheDocument();
     expect(screen.getByText("Biggest mesh opportunities")).toBeInTheDocument();

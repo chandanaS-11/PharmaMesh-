@@ -15,7 +15,14 @@ from ..models import Medicine, Store
 from .history import load_history
 
 
-def detect_anomalies(db: Session, today: date, days: int = 90, contamination: float = 0.01, limit: int = 50) -> dict:
+def detect_anomalies(
+    db: Session,
+    today: date,
+    days: int = 90,
+    contamination: float = 0.01,
+    limit: int = 50,
+    store_id: int | None = None,
+) -> dict:
     as_of = date.fromordinal(today.toordinal() - 1)
     df = load_history(db, as_of, days=days)
     if df.empty:
@@ -31,6 +38,8 @@ def detect_anomalies(db: Session, today: date, days: int = 90, contamination: fl
     # Gate: random Poisson-like noise has spread about sqrt(mean). Only keep points far outside that.
     excess = (df["quantity"] - df["mean"]).abs()
     hits = df[df["flag"] & (df["z"].abs() >= 3) & (excess >= 4 * np.sqrt(df["mean"] + 1)) & (excess >= 5)]
+    if store_id is not None:
+        hits = hits[hits["store_id"] == store_id]
     meds = {m.id: m.name for m in db.scalars(select(Medicine))}
     stores = {s.id: s.name for s in db.scalars(select(Store))}
     out = []
@@ -43,6 +52,8 @@ def detect_anomalies(db: Session, today: date, days: int = 90, contamination: fl
                     "message": f"Sold {int(r.quantity)} units vs a typical {r['mean']:.1f}/day."})
     # Second rule: a run of zero-sales days on a medicine that normally sells well (stock-out, billing gap or supply problem)
     for (s_id, m_id), grp in df.groupby(["store_id", "medicine_id"]):
+        if store_id is not None and int(s_id) != store_id:
+            continue
         mean = float(grp["quantity"].mean())
         if mean < 4:
             continue
